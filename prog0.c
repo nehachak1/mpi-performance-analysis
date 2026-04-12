@@ -1,8 +1,8 @@
 /*
 ============================================================================
 Filename    : prog0.c
-Author      : Your names goes here
-SCIPER		: Your SCIPER numbers
+Author      : Guillaume Lepin & Neha Chakraborty
+SCIPER		: 381189 & 373384
 ============================================================================
 */
 
