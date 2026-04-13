@@ -72,17 +72,18 @@ int main(int argc, char *argv[]) {
             free(send_reqs);
 
             int *result = calloc(size, sizeof(int));
-            int *tmp = calloc(size, sizeof(int));
+
+            int *tmp = calloc(size * (nprocs - 1), sizeof(int));
 
             int max_recv = size / B2 + 10;
-            MPI_Request *recv_reqs = malloc(max_recv * sizeof(MPI_Request));
+            MPI_Request *recv_reqs = malloc(max_recv * (nprocs - 1) * sizeof(MPI_Request));
             int rcount = 0;
 
             for(int p = 1; p < nprocs; p++) {
                 for(int i = 0; i < size; i += B2) {
                     int recv_size = (i + B2 <= size) ? B2 : (size - i);
 
-                    MPI_Irecv(&tmp[i], recv_size, MPI_INT,
+                    MPI_Irecv(&tmp[(p-1)*size + i], recv_size, MPI_INT,
                               p, 0, MPI_COMM_WORLD, &recv_reqs[rcount++]);
                 }
             }
@@ -90,8 +91,11 @@ int main(int argc, char *argv[]) {
             MPI_Waitall(rcount, recv_reqs, MPI_STATUSES_IGNORE);
             free(recv_reqs);
 
-            for(int i = 0; i < size; i++)
-                result[i] += tmp[i];
+            for(int p = 1; p < nprocs; p++) {
+                for(int i = 0; i < size; i++) {
+                    result[i] += tmp[(p-1)*size + i];
+                }
+            }
 
             for(int i = 0; i < size; i++)
                 model[i] += result[i];
