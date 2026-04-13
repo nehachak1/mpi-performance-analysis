@@ -9,8 +9,10 @@ SCIPER		: Your SCIPER numbers
 #include <stdio.h>
 #include <stdlib.h>
 #include "utility.h"
+#include <mpi.h>
 
 int main(int argc, char *argv[]) {
+    
     if(argc != 5) {
         printf("Usage: %s <M> <N> <K> <0|1>\n", argv[0]);
         return 1;
@@ -23,7 +25,10 @@ int main(int argc, char *argv[]) {
     int debug = atoi(argv[4]);
 
     /* Get the number of processes */
-    /* int nprocs = ??; */
+    int rank, nprocs;
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
     if(M % 2 != 0 || N % 2 != 0 || K % 2 != 0) {
         printf("M, N and K must be even\n");
@@ -46,21 +51,74 @@ int main(int argc, char *argv[]) {
 
     /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
     /* Parallelize and optimize this part only! */
+    int chunk = (M/2) / (nprocs);
+    int remainder = (M/2) % (nprocs);
+    int local_size = chunk + (rank < remainder ? 1 : 0);
+    int local_start = rank * chunk + min(rank, remainder);
+
+    int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
+
+    int *flat_matC_receive = NULL;
+    
+    
+    if(rank == 0) {
+        flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
+    }
+    
+    
+
     printf("Starting Computation...\n");
     set_clock();
-    for(int idx = 0; idx < M/2; idx++) {
+    for(int idx = local_start; idx < local_start + local_size; idx++){
         for(int jdx = 0; jdx < K/2; jdx++) {
-            matC[idx][jdx] = 0;
+            flat_matC[idx*(K/2) + jdx] = 0;
             for(int aoff = 0; aoff < 2; aoff++) {
                 for(int boff = 0; boff < 2; boff++) {
                     for(int kdx = 0; kdx < N; kdx++) {
-                        matC[idx][jdx] += matA[idx*2 + aoff][kdx] * matB[kdx][jdx*2 + boff];
+                        flat_matC[idx*(K/2) + jdx] += matA[idx*2 + aoff][kdx] * matB[kdx][jdx*2 + boff];
                     }
                 }
             }
         }
+        
+
+
     }
+    int counts[nprocs];
+    int displs[nprocs];
+    for (int p = 0; p < nprocs; p++) {
+        int p_chunk = (M/2) / nprocs + (p < remainder ? 1 : 0);
+        int p_start = p * chunk + min(p, remainder);
+        counts[p] = p_chunk * (K/2);
+        displs[p] = p_start * (K/2);
+    }
+    MPI_Gatherv(flat_matC, local_size * (K/2),
+                MPI_INT,
+                flat_matC_receive, 
+                counts, 
+                displs,
+                MPI_INT, 
+                0, 
+                MPI_COMM_WORLD);
     double totaltime = elapsed_time();
+
+    if (rank == 0) {
+        for (int i = 0; i < M/2; i++) {
+            for (int j = 0; j < K/2; j++) {
+                matC[i][j] = flat_matC_receive[i * (K/2) + j];
+            }
+        }
+    }
+    
+    if (rank != 0) {
+        free(flat_matC);
+        MPI_Finalize();
+        return 0;
+    }
+    free(flat_matC_receive);
+    free(flat_matC);
+    
+
 
     /* Step 4: Write matrix C into a csv file matC.csv and exit. */
     printf("Computation Done!\n");
@@ -68,4 +126,6 @@ int main(int argc, char *argv[]) {
         display_matrix(matC, M/2, K/2, "C");
     printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
     write_csv(matC, M/2, K/2, "matC.csv");
+    MPI_Finalize();
+    
 }
