@@ -51,7 +51,7 @@ int main(int argc, char *argv[]) {
         if(rank == 0) {
             int offset = 0;
 
-            int max_msgs = size / B1 + 10;
+            int max_msgs = (size / B1 + 2) * (nprocs - 1);
             MPI_Request *send_reqs = malloc(max_msgs * sizeof(MPI_Request));
             int scount = 0;
 
@@ -73,27 +73,22 @@ int main(int argc, char *argv[]) {
 
             int *result = calloc(size, sizeof(int));
 
-            int *tmp = calloc(size * (nprocs - 1), sizeof(int));
-
-            int max_recv = size / B2 + 10;
-            MPI_Request *recv_reqs = malloc(max_recv * (nprocs - 1) * sizeof(MPI_Request));
-            int rcount = 0;
-
             for(int p = 1; p < nprocs; p++) {
                 for(int i = 0; i < size; i += B2) {
+
                     int recv_size = (i + B2 <= size) ? B2 : (size - i);
 
-                    MPI_Irecv(&tmp[(p-1)*size + i], recv_size, MPI_INT,
-                              p, 0, MPI_COMM_WORLD, &recv_reqs[rcount++]);
-                }
-            }
+                    int *buf = malloc(recv_size * sizeof(int));
 
-            MPI_Waitall(rcount, recv_reqs, MPI_STATUSES_IGNORE);
-            free(recv_reqs);
+                    MPI_Recv(buf, recv_size, MPI_INT, p, 0,
+                             MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-            for(int p = 1; p < nprocs; p++) {
-                for(int i = 0; i < size; i++) {
-                    result[i] += tmp[(p-1)*size + i];
+                    for(int j = 0; j < recv_size; j++) {
+                        if (i + j < size)
+                            result[i + j] += buf[j];
+                    }
+
+                    free(buf);
                 }
             }
 
@@ -101,7 +96,6 @@ int main(int argc, char *argv[]) {
                 model[i] += result[i];
 
             free(result);
-            free(tmp);
 
         } else {
             int local_size = chunk + (rank == nprocs-1 ? remainder : 0);
@@ -109,7 +103,7 @@ int main(int argc, char *argv[]) {
             int *local = malloc(local_size * sizeof(int));
             int *out = calloc(size, sizeof(int));
 
-            int max_recv = local_size / B1 + 10;
+            int max_recv = (local_size / B1 + 2);
             MPI_Request *recv_reqs = malloc(max_recv * sizeof(MPI_Request));
             int rcount = 0;
 
@@ -125,7 +119,7 @@ int main(int argc, char *argv[]) {
 
             compute(local, out, local_size, size);
 
-            int max_send = size / B2 + 10;
+            int max_send = (size / B2 + 2);
             MPI_Request *send_reqs = malloc(max_send * sizeof(MPI_Request));
             int scount = 0;
 
