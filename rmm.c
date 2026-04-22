@@ -70,19 +70,17 @@ int main(int argc, char *argv[]) {
     printf("Starting Computation...\n");
     set_clock();
     for(int idx = local_start; idx < local_start + local_size; idx++){
+        int local_row = idx - local_start;
         for(int jdx = 0; jdx < K/2; jdx++) {
-            flat_matC[idx*(K/2) + jdx] = 0;
+            flat_matC[local_row*(K/2) + jdx] = 0;
             for(int aoff = 0; aoff < 2; aoff++) {
                 for(int boff = 0; boff < 2; boff++) {
                     for(int kdx = 0; kdx < N; kdx++) {
-                        flat_matC[idx*(K/2) + jdx] += matA[idx*2 + aoff][kdx] * matB[kdx][jdx*2 + boff];
+                        flat_matC[local_row*(K/2) + jdx] += matA[idx*2 + aoff][kdx] * matB[kdx][jdx*2 + boff];
                     }
                 }
             }
         }
-        
-
-
     }
     int counts[nprocs];
     int displs[nprocs];
