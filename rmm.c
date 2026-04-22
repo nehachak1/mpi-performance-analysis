@@ -54,7 +54,7 @@ int main(int argc, char *argv[]) {
     int chunk = (M/2) / (nprocs);
     int remainder = (M/2) % (nprocs);
     int local_size = chunk + (rank < remainder ? 1 : 0);
-    int local_start = rank * chunk + min(rank, remainder);
+    int local_start = rank * chunk + (rank < remainder ? rank : remainder);
 
     int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
 
@@ -88,7 +88,7 @@ int main(int argc, char *argv[]) {
     int displs[nprocs];
     for (int p = 0; p < nprocs; p++) {
         int p_chunk = (M/2) / nprocs + (p < remainder ? 1 : 0);
-        int p_start = p * chunk + min(p, remainder);
+        int p_start = p * chunk + (p < remainder ? p : remainder);
         counts[p] = p_chunk * (K/2);
         displs[p] = p_start * (K/2);
     }
