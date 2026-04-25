@@ -59,25 +59,45 @@ int main(int argc, char *argv[]) {
     int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
 
     int *flat_matC_receive = NULL;
-    
-    
+
     if(rank == 0) {
         flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
     }
-    
-    
+
+    int *flat_A = malloc((size_t)M * N * sizeof(int));
+    int *flat_B = malloc((size_t)N * K * sizeof(int));
+    for(int i = 0; i < M; i++)
+        for(int j = 0; j < N; j++)
+            flat_A[i * N + j] = matA[i][j];
+    for(int i = 0; i < N; i++)
+        for(int j = 0; j < K; j++)
+            flat_B[i * K + j] = matB[i][j];
+
+    int BLOCK = 32;
 
     printf("Starting Computation...\n");
     set_clock();
-    for(int idx = local_start; idx < local_start + local_size; idx++){
-        int local_row = idx - local_start;
-        for(int jdx = 0; jdx < K/2; jdx++) {
-            flat_matC[local_row*(K/2) + jdx] = 0;
-            for(int aoff = 0; aoff < 2; aoff++) {
-                for(int boff = 0; boff < 2; boff++) {
+    for(int ii = local_start; ii < local_start + local_size; ii += BLOCK) {
+        int i_end = (ii + BLOCK < local_start + local_size) ? ii + BLOCK : local_start + local_size;
+        for(int jj = 0; jj < K/2; jj += BLOCK) {
+            int j_end = (jj + BLOCK < K/2) ? jj + BLOCK : K/2;
+            for(int idx = ii; idx < i_end; idx++) {
+                int local_row = idx - local_start;
+                int *A0 = flat_A + (idx * 2)     * N;
+                int *A1 = flat_A + (idx * 2 + 1) * N;
+                for(int jdx = jj; jdx < j_end; jdx++) {
+                    int col0 = jdx * 2;
+                    int col1 = jdx * 2 + 1;
+                    int sum = 0;
                     for(int kdx = 0; kdx < N; kdx++) {
-                        flat_matC[local_row*(K/2) + jdx] += matA[idx*2 + aoff][kdx] * matB[kdx][jdx*2 + boff];
+                        int a0 = A0[kdx];
+                        int a1 = A1[kdx];
+                        int *Brow = flat_B + kdx * K;
+                        int b0 = Brow[col0];
+                        int b1 = Brow[col1];
+                        sum += a0 * b0 + a0 * b1 + a1 * b0 + a1 * b1;
                     }
+                    flat_matC[local_row * (K/2) + jdx] = sum;
                 }
             }
         }
@@ -108,6 +128,9 @@ int main(int argc, char *argv[]) {
         }
     }
     
+    free(flat_A);
+    free(flat_B);
+
     if (rank != 0) {
         free(flat_matC);
         MPI_Finalize();
