@@ -64,15 +64,16 @@ int main(int argc, char *argv[]) {
         flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
     }
 
-    int *flat_A = malloc((size_t)M * N * sizeof(int));
-    int *flat_B = malloc((size_t)N * K * sizeof(int));
-    int *flat_BT = malloc((size_t)K * N * sizeof(int));
-    for(int i = 0; i < M; i++)
+    /* Only allocate the slice of A this process needs (2 rows of A per row of C) */
+    int local_A_rows = local_size * 2;
+    int *flat_A_local = malloc((size_t)local_A_rows * N * sizeof(int));
+    for(int i = 0; i < local_A_rows; i++) {
+        int global_row = local_start * 2 + i;
         for(int j = 0; j < N; j++)
-            flat_A[i * N + j] = matA[i][j];
-    for(int i = 0; i < N; i++)
-        for(int j = 0; j < K; j++)
-            flat_B[i * K + j] = matB[i][j];
+            flat_A_local[i * N + j] = matA[global_row][j];
+    }
+
+    int *flat_BT = malloc((size_t)K * N * sizeof(int));
 
     int BLOCK = 32;
 
@@ -81,9 +82,9 @@ int main(int argc, char *argv[]) {
     }
     set_clock();
 
-    /* Transpose B: flat_BT[col][k] = flat_B[k][col] */
+    /* Transpose B directly from matB into flat_BT — no intermediate flat_B */
     for(int k = 0; k < N; k++) {
-        int *Brow = flat_B + k * K;
+        int *Brow = matB[k];
         for(int c = 0; c < K; c++) {
             flat_BT[c * N + k] = Brow[c];
         }
@@ -95,8 +96,8 @@ int main(int argc, char *argv[]) {
             int j_end = (jj + BLOCK < K/2) ? jj + BLOCK : K/2;
             for(int idx = ii; idx < i_end; idx++) {
                 int local_row = idx - local_start;
-                int *A0 = flat_A + (idx * 2)     * N;
-                int *A1 = flat_A + (idx * 2 + 1) * N;
+                int *A0 = flat_A_local + (local_row * 2)     * N;
+                int *A1 = flat_A_local + (local_row * 2 + 1) * N;
                 for(int jdx = jj; jdx < j_end; jdx++) {
                     int *B0 = flat_BT + (jdx * 2)     * N;
                     int *B1 = flat_BT + (jdx * 2 + 1) * N;
@@ -139,8 +140,7 @@ int main(int argc, char *argv[]) {
         }
     }
     
-    free(flat_A);
-    free(flat_B);
+    free(flat_A_local);
     free(flat_BT);
 
     if (rank != 0) {
