@@ -66,6 +66,7 @@ int main(int argc, char *argv[]) {
 
     int *flat_A = malloc((size_t)M * N * sizeof(int));
     int *flat_B = malloc((size_t)N * K * sizeof(int));
+    int *flat_BT = malloc((size_t)K * N * sizeof(int));
     for(int i = 0; i < M; i++)
         for(int j = 0; j < N; j++)
             flat_A[i * N + j] = matA[i][j];
@@ -75,8 +76,19 @@ int main(int argc, char *argv[]) {
 
     int BLOCK = 32;
 
-    printf("Starting Computation...\n");
+    if(rank == 0){
+        printf("Starting Computation...\n");
+    }
     set_clock();
+
+    /* Transpose B: flat_BT[col][k] = flat_B[k][col] */
+    for(int k = 0; k < N; k++) {
+        int *Brow = flat_B + k * K;
+        for(int c = 0; c < K; c++) {
+            flat_BT[c * N + k] = Brow[c];
+        }
+    }
+
     for(int ii = local_start; ii < local_start + local_size; ii += BLOCK) {
         int i_end = (ii + BLOCK < local_start + local_size) ? ii + BLOCK : local_start + local_size;
         for(int jj = 0; jj < K/2; jj += BLOCK) {
@@ -86,15 +98,14 @@ int main(int argc, char *argv[]) {
                 int *A0 = flat_A + (idx * 2)     * N;
                 int *A1 = flat_A + (idx * 2 + 1) * N;
                 for(int jdx = jj; jdx < j_end; jdx++) {
-                    int col0 = jdx * 2;
-                    int col1 = jdx * 2 + 1;
+                    int *B0 = flat_BT + (jdx * 2)     * N;
+                    int *B1 = flat_BT + (jdx * 2 + 1) * N;
                     int sum = 0;
                     for(int kdx = 0; kdx < N; kdx++) {
                         int a0 = A0[kdx];
                         int a1 = A1[kdx];
-                        int *Brow = flat_B + kdx * K;
-                        int b0 = Brow[col0];
-                        int b1 = Brow[col1];
+                        int b0 = B0[kdx];
+                        int b1 = B1[kdx];
                         sum += a0 * b0 + a0 * b1 + a1 * b0 + a1 * b1;
                     }
                     flat_matC[local_row * (K/2) + jdx] = sum;
@@ -130,6 +141,7 @@ int main(int argc, char *argv[]) {
     
     free(flat_A);
     free(flat_B);
+    free(flat_BT);
 
     if (rank != 0) {
         free(flat_matC);
