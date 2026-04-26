@@ -73,6 +73,9 @@ int main(int argc, char *argv[]) {
             flat_A_local[i * N + j] = matA[global_row][j];
     }
 
+    /* Free original matA — we now have what we need in flat_A_local */
+    for(int i = 0; i < M; i++) free(matA[i]);
+
     int *flat_BT = malloc((size_t)K * N * sizeof(int));
 
     int BLOCK = 32;
@@ -89,6 +92,9 @@ int main(int argc, char *argv[]) {
             flat_BT[c * N + k] = Brow[c];
         }
     }
+
+    /* Free original matB — we now have what we need in flat_BT */
+    for(int i = 0; i < N; i++) free(matB[i]);
 
     for(int ii = local_start; ii < local_start + local_size; ii += BLOCK) {
         int i_end = (ii + BLOCK < local_start + local_size) ? ii + BLOCK : local_start + local_size;
