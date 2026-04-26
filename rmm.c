@@ -78,14 +78,12 @@ int main(int argc, char *argv[]) {
 
     int *flat_BT = malloc((size_t)K * N * sizeof(int));
 
-    int BLOCK = 32;
-
     if(rank == 0){
         printf("Starting Computation...\n");
     }
     set_clock();
 
-    /* Transpose B directly from matB into flat_BT — no intermediate flat_B */
+    /* Transpose B once into flat_BT for cache-friendly column access */
     for(int k = 0; k < N; k++) {
         int *Brow = matB[k];
         for(int c = 0; c < K; c++) {
@@ -96,24 +94,19 @@ int main(int argc, char *argv[]) {
     /* Free original matB — we now have what we need in flat_BT */
     for(int i = 0; i < N; i++) free(matB[i]);
 
-    for(int ii = local_start; ii < local_start + local_size; ii += BLOCK) {
-        int i_end = (ii + BLOCK < local_start + local_size) ? ii + BLOCK : local_start + local_size;
-        for(int jj = 0; jj < K/2; jj += BLOCK) {
-            int j_end = (jj + BLOCK < K/2) ? jj + BLOCK : K/2;
-            for(int idx = ii; idx < i_end; idx++) {
-                int local_row = idx - local_start;
-                int *A0 = flat_A_local + (local_row * 2)     * N;
-                int *A1 = flat_A_local + (local_row * 2 + 1) * N;
-                for(int jdx = jj; jdx < j_end; jdx++) {
-                    int *B0 = flat_BT + (jdx * 2)     * N;
-                    int *B1 = flat_BT + (jdx * 2 + 1) * N;
-                    int sum = 0;
-                    for(int kdx = 0; kdx < N; kdx++) {
-                        sum += (A0[kdx] + A1[kdx]) * (B0[kdx] + B1[kdx]);
-                    }
-                    flat_matC[local_row * (K/2) + jdx] = sum;
-                }
+    /* Compute local rows of C */
+    for(int idx = local_start; idx < local_start + local_size; idx++) {
+        int local_row = idx - local_start;
+        int *A0 = flat_A_local + (local_row * 2)     * N;
+        int *A1 = flat_A_local + (local_row * 2 + 1) * N;
+        for(int jdx = 0; jdx < K/2; jdx++) {
+            int *B0 = flat_BT + (jdx * 2)     * N;
+            int *B1 = flat_BT + (jdx * 2 + 1) * N;
+            int sum = 0;
+            for(int kdx = 0; kdx < N; kdx++) {
+                sum += (A0[kdx] + A1[kdx]) * (B0[kdx] + B1[kdx]);
             }
+            flat_matC[local_row * (K/2) + jdx] = sum;
         }
     }
     int counts[nprocs];
