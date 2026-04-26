@@ -8,152 +8,138 @@ SCIPER		: 381189 & 373384
 
 #include <stdio.h>
 #include <stdlib.h>
-#include "utility.h"
 #include <mpi.h>
+#include "utility.h"
+
+#define BLOCK_SIZE 64  // Tune based on L1 cache size
 
 int main(int argc, char *argv[]) {
-    
-    if(argc != 5) {
-        printf("Usage: %s <M> <N> <K> <0|1>\n", argv[0]);
-        return 1;
-    }
-    
-    /* Step 1: Read the values of M, N and K from the command line arguments. */
-    int M = atoi(argv[1]);
-    int N = atoi(argv[2]);
-    int K = atoi(argv[3]);
-    int debug = atoi(argv[4]);
-
-    /* Get the number of processes */
-    int rank, nprocs;
     MPI_Init(&argc, &argv);
+    int rank, nprocs;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
-    if(M % 2 != 0 || N % 2 != 0 || K % 2 != 0) {
-        printf("M, N and K must be even\n");
+    if (argc != 5) {
+        if (rank == 0) printf("Usage: %s <M> <N> <K> <0|1>\n", argv[0]);
+        MPI_Finalize();
         return 1;
     }
 
-    /* Step 2: Generates and initializes matrices A and B with random values. */
-    int *matA[M];
-    int *matB[N];
-    int *matC[M/2];
+    /* Step 1: Read M, N, K */
+    int M = atoi(argv[1]), N = atoi(argv[2]), K = atoi(argv[3]), debug = atoi(argv[4]);
 
+    if (M % 2 || N % 2 || K % 2) {
+        if (rank == 0) printf("M, N, K must be even\n");
+        MPI_Finalize();
+        return 1;
+    }
+
+    /* Step 2: Initialize matrices */
+    int *matA[M], *matB[N], *matC[M/2];
     init_mat(matA, M, N, 0);
-    init_mat(matB, N, K, 1);        
-    init_mat(matC, M/2, K/2, -1);   // -1 indicates that matrix is initialized with 0s
+    init_mat(matB, N, K, 1);
+    init_mat(matC, M/2, K/2, -1); // Initialize with 0s
 
-    if(debug) {
+    if (debug && rank == 0) {
         display_matrix(matA, M, N, "A");
         display_matrix(matB, N, K, "B");
     }
 
-    /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
-    /* Parallelize and optimize this part only! */
-    int chunk = (M/2) / (nprocs);
-    int remainder = (M/2) % (nprocs);
-    int local_size = chunk + (rank < remainder ? 1 : 0);
-    int local_start = rank * chunk + (rank < remainder ? rank : remainder);
-
-    int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
-
-    int *flat_matC_receive = NULL;
-
-    if(rank == 0) {
-        flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
-    }
-
-    /* Only allocate the slice of A this process needs (2 rows of A per row of C) */
-    int local_A_rows = local_size * 2;
-    int *flat_A_local = malloc((size_t)local_A_rows * N * sizeof(int));
-    for(int i = 0; i < local_A_rows; i++) {
-        int global_row = local_start * 2 + i;
-        for(int j = 0; j < N; j++)
-            flat_A_local[i * N + j] = matA[global_row][j];
-    }
-
-    /* Free original matA — we now have what we need in flat_A_local */
-    for(int i = 0; i < M; i++) free(matA[i]);
-
-    int *flat_BT = malloc((size_t)K * N * sizeof(int));
-
-    if(rank == 0){
-        printf("Starting Computation...\n");
-    }
+    /* Step 3: Parallel computation (timed) */
+    if (rank == 0) printf("Starting Computation...\n");
     set_clock();
 
-    /* Transpose B once into flat_BT for cache-friendly column access */
-    for(int k = 0; k < N; k++) {
-        int *Brow = matB[k];
-        for(int c = 0; c < K; c++) {
-            flat_BT[c * N + k] = Brow[c];
+    // Transpose B for cache-friendly access (within Step 3)
+    int (*B_transposed)[N] = malloc(K * sizeof(*B_transposed));
+    for (int k = 0; k < N; k++) {
+        for (int j = 0; j < K; j++) {
+            B_transposed[j][k] = matB[k][j];
         }
     }
 
-    /* Free original matB — we now have what we need in flat_BT */
-    for(int i = 0; i < N; i++) free(matB[i]);
+    // Work distribution using MPI ranks
+    int total_elements = (M/2) * (K/2);
+    int elem_per_proc = total_elements / nprocs;
+    int remainder = total_elements % nprocs;
 
-    /* Compute local rows of C */
-    for(int idx = local_start; idx < local_start + local_size; idx++) {
-        int local_row = idx - local_start;
-        int *A0 = flat_A_local + (local_row * 2)     * N;
-        int *A1 = flat_A_local + (local_row * 2 + 1) * N;
-        for(int jdx = 0; jdx < K/2; jdx++) {
-            int *B0 = flat_BT + (jdx * 2)     * N;
-            int *B1 = flat_BT + (jdx * 2 + 1) * N;
-            int sum = 0;
-            for(int kdx = 0; kdx < N; kdx++) {
-                sum += (A0[kdx] + A1[kdx]) * (B0[kdx] + B1[kdx]);
+    int start = rank < remainder
+        ? rank * (elem_per_proc + 1)
+        : remainder * (elem_per_proc + 1) + (rank - remainder) * elem_per_proc;
+    int end = start + (rank < remainder ? elem_per_proc : elem_per_proc - 1);
+
+    // Blocked computation (cache-aware)
+    for (int elem = start; elem <= end; elem++) {
+        int idx = elem / (K/2);
+        int jdx = elem % (K/2);
+        matC[idx][jdx] = 0;
+
+        for (int k_block = 0; k_block < N; k_block += BLOCK_SIZE) {
+            int k_end = (k_block + BLOCK_SIZE < N) ? k_block + BLOCK_SIZE : N;
+
+            for (int kdx = k_block; kdx < k_end; kdx++) {
+                // Fused aoff/boff computation
+                int A0 = matA[idx*2][kdx];
+                int A1 = matA[idx*2 + 1][kdx];
+                int B0 = B_transposed[jdx*2][kdx];
+                int B1 = B_transposed[jdx*2 + 1][kdx];
+
+                matC[idx][jdx] += A0 * B0 + A0 * B1 + A1 * B0 + A1 * B1;
             }
-            flat_matC[local_row * (K/2) + jdx] = sum;
         }
     }
-    int counts[nprocs];
-    int displs[nprocs];
-    for (int p = 0; p < nprocs; p++) {
-        int p_chunk = (M/2) / nprocs + (p < remainder ? 1 : 0);
-        int p_start = p * chunk + (p < remainder ? p : remainder);
-        counts[p] = p_chunk * (K/2);
-        displs[p] = p_start * (K/2);
-    }
-    MPI_Gatherv(flat_matC, local_size * (K/2),
-                MPI_INT,
-                flat_matC_receive, 
-                counts, 
-                displs,
-                MPI_INT, 
-                0, 
-                MPI_COMM_WORLD);
-    double totaltime = elapsed_time();
 
+    // MPI data aggregation
+    int *flatC = malloc(total_elements * sizeof(int));
+    for (int i = 0; i < M/2; i++) {
+        for (int j = 0; j < K/2; j++) {
+            flatC[i * (K/2) + j] = matC[i][j];
+        }
+    }
+
+    int *globalC = (rank == 0) ? malloc(total_elements * sizeof(int)) : NULL;
+    int *recvcounts = NULL, *displs = NULL;
+
+    if (rank == 0) {
+        recvcounts = malloc(nprocs * sizeof(int));
+        displs = malloc(nprocs * sizeof(int));
+        int offset = 0;
+        for (int i = 0; i < nprocs; i++) {
+            recvcounts[i] = (i < remainder) ? (elem_per_proc + 1) : elem_per_proc;
+            displs[i] = offset;
+            offset += recvcounts[i];
+        }
+    }
+
+    MPI_Gatherv(
+        &flatC[start], end - start + 1, MPI_INT,
+        globalC, recvcounts, displs, MPI_INT,
+        0, MPI_COMM_WORLD
+    );
+
+    // Cleanup
+    free(B_transposed);
+    free(flatC);
     if (rank == 0) {
         for (int i = 0; i < M/2; i++) {
             for (int j = 0; j < K/2; j++) {
-                matC[i][j] = flat_matC_receive[i * (K/2) + j];
+                matC[i][j] = globalC[i * (K/2) + j];
             }
         }
+        free(globalC);
+        free(recvcounts);
+        free(displs);
     }
-    
-    free(flat_A_local);
-    free(flat_BT);
 
-    if (rank != 0) {
-        free(flat_matC);
-        MPI_Finalize();
-        return 0;
+    double totaltime = elapsed_time();
+
+    /* Step 4: Output */
+    if (rank == 0) {
+        printf("Computation Done!\n");
+        if (debug) display_matrix(matC, M/2, K/2, "C");
+        printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
+        write_csv(matC, M/2, K/2, "matC.csv");
     }
-    free(flat_matC_receive);
-    free(flat_matC);
-    
 
-
-    /* Step 4: Write matrix C into a csv file matC.csv and exit. */
-    printf("Computation Done!\n");
-    if(debug)
-        display_matrix(matC, M/2, K/2, "C");
-    printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
-    write_csv(matC, M/2, K/2, "matC.csv");
     MPI_Finalize();
-    
+    return 0;
 }
