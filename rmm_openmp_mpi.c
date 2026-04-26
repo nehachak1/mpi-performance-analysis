@@ -63,54 +63,66 @@ int main(int argc, char *argv[]) {
     int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
 
     int *flat_matC_receive = NULL;
-    
-    
+
     if(rank == 0) {
         flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
     }
-    
+
+    /* Only allocate the slice of A this process needs (2 rows of A per row of C) */
+    int local_A_rows = local_size * 2;
+    int *flat_A_local = malloc((size_t)local_A_rows * N * sizeof(int));
+    for(int i = 0; i < local_A_rows; i++) {
+        int global_row = local_start * 2 + i;
+        for(int j = 0; j < N; j++)
+            flat_A_local[i * N + j] = matA[global_row][j];
+    }
+
+    int *flat_BT = malloc((size_t)K * N * sizeof(int));
+
+    int BLOCK = 32;
+
     omp_set_num_threads(nthreads);
 
-    printf("Starting Computation...\n");
+    if(rank == 0){
+        printf("Starting Computation...\n");
+    }
     set_clock();
 
-    int BLOCK_SIZE = 16;
+    /* Transpose B directly from matB into flat_BT (parallelized) */
+    #pragma omp parallel for
+    for(int k = 0; k < N; k++) {
+        int *Brow = matB[k];
+        for(int c = 0; c < K; c++) {
+            flat_BT[c * N + k] = Brow[c];
+        }
+    }
 
-    #pragma omp parallel for collapse(2) 
-    for(int i = local_start; i < local_start + local_size; i += BLOCK_SIZE) {
-        for(int j = 0; j < K/2; j += BLOCK_SIZE) {
-        
-            int i_end = (i + BLOCK_SIZE < local_start + local_size) ? i + BLOCK_SIZE : local_start + local_size;
-
-            int j_end = (j + BLOCK_SIZE < K/2) ? j + BLOCK_SIZE : K/2;
-            
-            for(int i1 = i; i1 < i_end; i1++) {
-                for(int j1 = j; j1 < j_end; j1++) {
-                    
-                    int *A0 = matA[i1*2];
-                    int *A1 = matA[i1*2 + 1];
-
-                    int col0 = j1*2;
-                    int col1 = j1*2 + 1;
-
+    #pragma omp parallel for collapse(2) schedule(static)
+    for(int ii = local_start; ii < local_start + local_size; ii += BLOCK) {
+        for(int jj = 0; jj < K/2; jj += BLOCK) {
+            int i_end = (ii + BLOCK < local_start + local_size) ? ii + BLOCK : local_start + local_size;
+            int j_end = (jj + BLOCK < K/2) ? jj + BLOCK : K/2;
+            for(int idx = ii; idx < i_end; idx++) {
+                int local_row = idx - local_start;
+                int *A0 = flat_A_local + (local_row * 2)     * N;
+                int *A1 = flat_A_local + (local_row * 2 + 1) * N;
+                for(int jdx = jj; jdx < j_end; jdx++) {
+                    int *B0 = flat_BT + (jdx * 2)     * N;
+                    int *B1 = flat_BT + (jdx * 2 + 1) * N;
                     int sum = 0;
-                    for(int k = 0; k < N; k++) {
-                        int a0_val = A0[k];
-                        int a1_val = A1[k];
-                        int b_col0 = matB[k][col0];
-                        int b_col1 = matB[k][col1];
-                        
-                        sum += a0_val * b_col0;
-                        sum += a0_val * b_col1;
-                        sum += a1_val * b_col0;
-                        sum += a1_val * b_col1;
+                    for(int kdx = 0; kdx < N; kdx++) {
+                        int a0 = A0[kdx];
+                        int a1 = A1[kdx];
+                        int b0 = B0[kdx];
+                        int b1 = B1[kdx];
+                        sum += a0 * b0 + a0 * b1 + a1 * b0 + a1 * b1;
                     }
-
-                    flat_matC[(i1 - local_start) * (K/2) + j1] = sum;;
+                    flat_matC[local_row * (K/2) + jdx] = sum;
                 }
             }
         }
     }
+
     int counts[nprocs];
     int displs[nprocs];
     for (int p = 0; p < nprocs; p++) {
@@ -121,11 +133,11 @@ int main(int argc, char *argv[]) {
     }
     MPI_Gatherv(flat_matC, local_size * (K/2),
                 MPI_INT,
-                flat_matC_receive, 
-                counts, 
+                flat_matC_receive,
+                counts,
                 displs,
-                MPI_INT, 
-                0, 
+                MPI_INT,
+                0,
                 MPI_COMM_WORLD);
     double totaltime = elapsed_time();
 
@@ -137,6 +149,9 @@ int main(int argc, char *argv[]) {
         }
     }
     
+    free(flat_A_local);
+    free(flat_BT);
+
     if (rank != 0) {
         free(flat_matC);
         MPI_Finalize();
