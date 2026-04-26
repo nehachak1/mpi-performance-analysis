@@ -109,11 +109,7 @@ int main(int argc, char *argv[]) {
                     int *B1 = flat_BT + (jdx * 2 + 1) * N;
                     int sum = 0;
                     for(int kdx = 0; kdx < N; kdx++) {
-                        int a0 = A0[kdx];
-                        int a1 = A1[kdx];
-                        int b0 = B0[kdx];
-                        int b1 = B1[kdx];
-                        sum += a0 * b0 + a0 * b1 + a1 * b0 + a1 * b1;
+                        sum += (A0[kdx] + A1[kdx]) * (B0[kdx] + B1[kdx]);
                     }
                     flat_matC[local_row * (K/2) + jdx] = sum;
                 }
