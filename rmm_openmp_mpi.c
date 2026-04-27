@@ -12,13 +12,15 @@ SCIPER		: 381189 & 373384
 #include <mpi.h>
 #include <omp.h>
 
+#define BLOCK_SIZE 64
+
 int main(int argc, char *argv[]) {
-    
+
     if(argc != 6) {
-        printf("Usage: %s <M> <N> <K> <0|1>\n", argv[0]);
+        printf("Usage: %s <M> <N> <K> <0|1> <nthreads>\n", argv[0]);
         return 1;
     }
-    
+
     /* Step 1: Read the values of M, N and K from the command line arguments. */
     int M = atoi(argv[1]);
     int N = atoi(argv[2]);
@@ -43,7 +45,7 @@ int main(int argc, char *argv[]) {
     int *matC[M/2];
 
     init_mat(matA, M, N, 0);
-    init_mat(matB, N, K, 1);        
+    init_mat(matB, N, K, 1);
     init_mat(matC, M/2, K/2, -1);   // -1 indicates that matrix is initialized with 0s
 
     if(debug) {
@@ -51,38 +53,8 @@ int main(int argc, char *argv[]) {
         display_matrix(matB, N, K, "B");
     }
 
-    
-
     /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
     /* Parallelize and optimize this part only! */
-    int chunk = (M/2) / (nprocs);
-    int remainder = (M/2) % (nprocs);
-    int local_size = chunk + (rank < remainder ? 1 : 0);
-    int local_start = rank * chunk + (rank < remainder ? rank : remainder);
-
-    int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
-
-    int *flat_matC_receive = NULL;
-
-    if(rank == 0) {
-        flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
-    }
-
-    /* Only allocate the slice of A this process needs (2 rows of A per row of C) */
-    int local_A_rows = local_size * 2;
-    int *flat_A_local = malloc((size_t)local_A_rows * N * sizeof(int));
-    for(int i = 0; i < local_A_rows; i++) {
-        int global_row = local_start * 2 + i;
-        for(int j = 0; j < N; j++)
-            flat_A_local[i * N + j] = matA[global_row][j];
-    }
-
-    /* Free original matA — we now have what we need in flat_A_local */
-    for(int i = 0; i < M; i++) free(matA[i]);
-
-    int *flat_BT = malloc((size_t)K * N * sizeof(int));
-
-    int BLOCK = 32;
 
     omp_set_num_threads(nthreads);
 
@@ -91,7 +63,9 @@ int main(int argc, char *argv[]) {
     }
     set_clock();
 
-    /* Transpose B directly from matB into flat_BT (parallelized) */
+    int *flat_BT = malloc((size_t)K * N * sizeof(int));
+
+    /* Transpose B once into flat_BT for cache-friendly column access */
     #pragma omp parallel for
     for(int k = 0; k < N; k++) {
         int *Brow = matB[k];
@@ -100,40 +74,66 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Free original matB — we now have what we need in flat_BT */
-    for(int i = 0; i < N; i++) free(matB[i]);
+    int total = (M/2) * (K/2);
+    int chunk = total / nprocs;
+    int rem = total % nprocs;
+    int local_size = rank < rem ? chunk + 1 : chunk;
+    int local_start = rank < rem
+        ? rank * (chunk + 1)
+        : rem * (chunk + 1) + (rank - rem) * chunk;
 
-    #pragma omp parallel for collapse(2) schedule(static)
-    for(int ii = local_start; ii < local_start + local_size; ii += BLOCK) {
-        for(int jj = 0; jj < K/2; jj += BLOCK) {
-            int i_end = (ii + BLOCK < local_start + local_size) ? ii + BLOCK : local_start + local_size;
-            int j_end = (jj + BLOCK < K/2) ? jj + BLOCK : K/2;
-            for(int idx = ii; idx < i_end; idx++) {
-                int local_row = idx - local_start;
-                int *A0 = flat_A_local + (local_row * 2)     * N;
-                int *A1 = flat_A_local + (local_row * 2 + 1) * N;
-                for(int jdx = jj; jdx < j_end; jdx++) {
-                    int *B0 = flat_BT + (jdx * 2)     * N;
-                    int *B1 = flat_BT + (jdx * 2 + 1) * N;
-                    int sum = 0;
-                    for(int kdx = 0; kdx < N; kdx++) {
-                        sum += (A0[kdx] + A1[kdx]) * (B0[kdx] + B1[kdx]);
-                    }
-                    flat_matC[local_row * (K/2) + jdx] = sum;
+    int *flat_matC = malloc(total * sizeof(int));
+
+    int *flat_matC_receive = NULL;
+
+    if(rank == 0) {
+        flat_matC_receive = malloc(total * sizeof(int));
+    }
+
+    /* Compute local elements of C — OpenMP parallelizes within this MPI process */
+    #pragma omp parallel num_threads(num_threads)
+    {
+        #pragma omp for schedule(static)
+        for(int e = local_start; e < local_start + local_size; e++) {
+            int idx = e / (K/2);
+            int jdx = e % (K/2);
+            matC[idx][jdx] = 0;
+
+            for(int block = 0; block < N; block += BLOCK_SIZE) {
+                int block_end = (block + BLOCK_SIZE < N) ? block + BLOCK_SIZE : N;
+
+                for(int k = block; k < block_end; k++) {
+                    int A0 = matA[idx * 2][k];
+                    int A1 = matA[idx * 2 + 1][k];
+                    int B0 = flat_BT[jdx * 2 * N + k];
+                    int B1 = flat_BT[(jdx * 2 + 1) * N + k];
+                    matC[idx][jdx] += (A0 + A1) * (B0 + B1);
                 }
             }
         }
     }
+    
 
-    int counts[nprocs];
-    int displs[nprocs];
-    for (int p = 0; p < nprocs; p++) {
-        int p_chunk = (M/2) / nprocs + (p < remainder ? 1 : 0);
-        int p_start = p * chunk + (p < remainder ? p : remainder);
-        counts[p] = p_chunk * (K/2);
-        displs[p] = p_start * (K/2);
+    int *counts = NULL;
+    int *displs = NULL;
+    if(rank == 0){
+        counts = malloc(nprocs * sizeof(int));
+        displs = malloc(nprocs * sizeof(int));
+
+        for (int p = 0; p < nprocs; p++) {
+            counts[p] = (p < rem) ? chunk + 1 : chunk;
+            displs[p] = (p < rem) ?
+                        p * (chunk + 1) : rem * (chunk + 1) + (p - rem) * chunk;
+        }
     }
-    MPI_Gatherv(flat_matC, local_size * (K/2),
+
+    for (int i = 0; i < M/2; i++) {
+        for (int j = 0; j < K/2; j++) {
+            flat_matC[i * (K/2) + j] = matC[i][j];
+        }
+    }
+
+    MPI_Gatherv(&flat_matC[local_start], local_size,
                 MPI_INT,
                 flat_matC_receive,
                 counts,
@@ -141,7 +141,16 @@ int main(int argc, char *argv[]) {
                 MPI_INT,
                 0,
                 MPI_COMM_WORLD);
-    double totaltime = elapsed_time();
+
+
+    free(flat_BT);
+    free(flat_matC);
+    if (rank != 0) {
+        free(counts);
+        free(displs);
+        MPI_Finalize();
+        return 0;
+    }
 
     if (rank == 0) {
         for (int i = 0; i < M/2; i++) {
@@ -149,20 +158,12 @@ int main(int argc, char *argv[]) {
                 matC[i][j] = flat_matC_receive[i * (K/2) + j];
             }
         }
+        free(counts);
+        free(displs);
+        free(flat_matC_receive);
     }
-    
-    free(flat_A_local);
-    free(flat_BT);
 
-    if (rank != 0) {
-        free(flat_matC);
-        MPI_Finalize();
-        return 0;
-    }
-    free(flat_matC_receive);
-    free(flat_matC);
-    
-
+    double totaltime = elapsed_time();
 
     /* Step 4: Write matrix C into a csv file matC.csv and exit. */
     printf("Computation Done!\n");
@@ -171,5 +172,4 @@ int main(int argc, char *argv[]) {
     printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
     write_csv(matC, M/2, K/2, "matC.csv");
     MPI_Finalize();
-    
 }

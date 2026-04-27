@@ -11,6 +11,8 @@ SCIPER		: 381189 & 373384
 #include "utility.h"
 #include <mpi.h>
 
+#define BLOCK_SIZE 64
+
 int main(int argc, char *argv[]) {
     
     if(argc != 5) {
@@ -51,29 +53,12 @@ int main(int argc, char *argv[]) {
 
     /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
     /* Parallelize and optimize this part only! */
-    int chunk = (M/2) / (nprocs);
-    int remainder = (M/2) % (nprocs);
-    int local_size = chunk + (rank < remainder ? 1 : 0);
-    int local_start = rank * chunk + (rank < remainder ? rank : remainder);
-
-    int *flat_matC = malloc(local_size * (K/2) * sizeof(int));
-
-    int *flat_matC_receive = NULL;
-
-    if(rank == 0) {
-        flat_matC_receive = malloc((M/2) * (K/2) * sizeof(int));
-    }
-
-    /* Only allocate the slice of A this process needs (2 rows of A per row of C) */
-    int local_A_rows = local_size * 2;
-    int *flat_A_local = malloc((size_t)local_A_rows * N * sizeof(int));
-    for(int i = 0; i < local_A_rows; i++) {
-        int global_row = local_start * 2 + i;
-        for(int j = 0; j < N; j++)
-            flat_A_local[i * N + j] = matA[global_row][j];
-    }
-
     
+
+    if(rank == 0){
+        printf("Starting Computation...\n");
+    }
+    set_clock();
 
     int *flat_BT = malloc((size_t)K * N * sizeof(int));
 
@@ -85,16 +70,53 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Free original matB and matA — we now have what we need in flat_BT */
-    for(int i = 0; i < N; i++) free(matB[i]);
-    for(int i = 0; i < M; i++) free(matA[i]);
+    int total = (M/2) * (K/2);
+    int chunk = total / nprocs;
+    int rem = total % nprocs;
+    int local_size = rank < rem ? chunk + 1 : chunk;
+    int local_start = rank < rem 
+        ? rank * (chunk + 1) 
+        : rem * (chunk + 1) + (rank - rem) * chunk;
 
-    if(rank == 0){
-        printf("Starting Computation...\n");
+    int *flat_matC = malloc(total * sizeof(int));
+
+    int *flat_matC_receive = NULL;
+
+    if(rank == 0) {
+        flat_matC_receive = malloc(total * sizeof(int));
     }
-    set_clock();
+
+    /* Only allocate the slice of A this process needs (2 rows of A per row of C) */
+    /*int local_A_rows = local_size * 2;
+    int *flat_A_local = malloc((size_t)local_A_rows * N * sizeof(int));
+    for(int i = 0; i < local_A_rows; i++) {
+        int global_row = local_start * 2 + i;
+        for(int j = 0; j < N; j++)
+            flat_A_local[i * N + j] = matA[global_row][j];
+    }*/
 
     /* Compute local rows of C */
+    for(int e = local_start; e < local_start + local_size; e++) {
+        int idx = e / (K/2); // global row index in A
+        int jdx = e % (K/2); // global column index in B
+        matC[idx][jdx] = 0;
+
+        for( int block = 0; block < N; block += BLOCK_SIZE) {
+
+            int block_end = (block + BLOCK_SIZE < N) ? block + BLOCK_SIZE : N;
+
+            for(int k = block; k < block_end; k++) {
+                int A0 = matA[idx * 2][k];
+                int A1 = matA[idx * 2 + 1][k];
+                int B0 = flat_BT[jdx * 2 * N + k];
+                int B1 = flat_BT[(jdx * 2 + 1) * N + k];
+                matC[idx][jdx] += (A0 + A1) * (B0 + B1);
+            }
+        }
+        
+
+    }
+    /*
     for(int idx = local_start; idx < local_start + local_size; idx++) {
         int local_row = idx - local_start;
         int *A0 = flat_A_local + (local_row * 2)     * N;
@@ -108,16 +130,27 @@ int main(int argc, char *argv[]) {
             }
             flat_matC[local_row * (K/2) + jdx] = sum;
         }
+    }*/
+    int *counts = NULL;
+    int *displs = NULL;
+    if(rank == 0){
+        counts = malloc(nprocs * sizeof(int));
+        displs = malloc(nprocs * sizeof(int));
+
+        for (int p = 0; p < nprocs; p++) {
+            counts[p] = (p < rem) ? chunk + 1 : chunk;
+            displs[p] = (p < rem) ? 
+                        p * (chunk + 1) : rem * (chunk + 1) + (p - rem) * chunk;
+        }
     }
-    int counts[nprocs];
-    int displs[nprocs];
-    for (int p = 0; p < nprocs; p++) {
-        int p_chunk = (M/2) / nprocs + (p < remainder ? 1 : 0);
-        int p_start = p * chunk + (p < remainder ? p : remainder);
-        counts[p] = p_chunk * (K/2);
-        displs[p] = p_start * (K/2);
+    
+    for (int i = 0; i < M/2; i++) {
+        for (int j = 0; j < K/2; j++) {
+            flat_matC[i * (K/2) + j] = matC[i][j];
+        }
     }
-    MPI_Gatherv(flat_matC, local_size * (K/2),
+
+    MPI_Gatherv(&flat_matC[local_start], local_size,
                 MPI_INT,
                 flat_matC_receive, 
                 counts, 
@@ -125,7 +158,16 @@ int main(int argc, char *argv[]) {
                 MPI_INT, 
                 0, 
                 MPI_COMM_WORLD);
-    double totaltime = elapsed_time();
+    
+               
+    free(flat_BT);
+    free(flat_matC);              
+    if (rank != 0) {
+        free(counts);
+        free(displs);
+        MPI_Finalize();
+        return 0;
+    }            
 
     if (rank == 0) {
         for (int i = 0; i < M/2; i++) {
@@ -133,18 +175,13 @@ int main(int argc, char *argv[]) {
                 matC[i][j] = flat_matC_receive[i * (K/2) + j];
             }
         }
+        free(counts);
+        free(displs);
+        free(flat_matC_receive);
+
     }
     
-    free(flat_A_local);
-    free(flat_BT);
-
-    if (rank != 0) {
-        free(flat_matC);
-        MPI_Finalize();
-        return 0;
-    }
-    free(flat_matC_receive);
-    free(flat_matC);
+    double totaltime = elapsed_time();
     
 
 
