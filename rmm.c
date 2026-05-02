@@ -11,8 +11,7 @@ SCIPER		: 381189 & 373384
 #include "utility.h"
 #include <mpi.h>
 
-#define BLOCK 16
-
+#define TILE_SIZE 16
 
 int main(int argc, char *argv[]) {
 
@@ -39,25 +38,22 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    int rows_min = (M + nprocs - 1) / nprocs;
-    int rows_blk = (rows_min + BLOCK - 1) / BLOCK;
-    int n_rows   = rows_blk * BLOCK;
+    /* Padded sizes — every rank computes the same values from M, N, K, nprocs.
+       Padded entries are zero (calloc) and contribute nothing to the sum. */
+    int rows_base = (M + nprocs - 1) / nprocs;
+    int rows_per_proc_A = (rows_base + TILE_SIZE * 2 - 1);
+    int N_pad = (N + TILE_SIZE * 2 - 1);
+    int K_pad = (K + TILE_SIZE * 2 - 1);
+    int pad = N_pad * K_pad;
 
-    int n_blocks = (N + BLOCK - 1) / BLOCK;
-    int N_pad    = n_blocks * BLOCK;
 
-    int k_groups = (K + BLOCK - 1) / BLOCK;
-    int K_pad    = k_groups * BLOCK;
-
-    int rowsC = n_rows / 2;
-    int colsC = K_pad / 2;
-    int slab  = rowsC * colsC;          /* per-rank gather chunk size */
-
-    /* Step 2: Generates and initializes matrices A and B with random values. */
+    /* flatB_pad is allocated by every rank: rank 0 fills it from matB,
+       non-rank-0 use it as the receive buffer for MPI_Bcast. */
     int *flatA = NULL;
-    int *flatB = NULL;
+    int *flatB = calloc((size_t)pad, sizeof(int));
     int *flatC = NULL;
 
+    //Only process 0 initializes the matrices and starts the clock for memory improvement
     if (rank == 0) {
         /* Step 2: Generates and initializes matrices A and B with random values. */
         int *matA[M];
@@ -73,79 +69,79 @@ int main(int argc, char *argv[]) {
             display_matrix(matB, N, K, "B");
         }
 
-        flatA = calloc((size_t)nprocs * n_rows * N_pad, sizeof(int));
+        
+        flatA = calloc((size_t)nprocs * rows_per_proc_A * N_pad, sizeof(int));
         for (int i = 0; i < M; i++)
             for (int j = 0; j < N; j++)
                 flatA[i * N_pad + j] = matA[i][j];
-
-        flatB = calloc((size_t)N_pad * K_pad, sizeof(int));
+        
+        flatC = calloc((size_t)nprocs * (rows_per_proc_A/2) * (K_pad/2), sizeof(int));
         for (int i = 0; i < N; i++)
             for (int j = 0; j < K; j++)
                 flatB[i * K_pad + j] = matB[i][j];
-
-        
-        flatC = calloc((size_t)nprocs * slab, sizeof(int));
-
-        
         
 
         /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
         /* Parallelize and optimize this part only! */
         printf("Starting Computation...\n");
         set_clock();
-    } else {
-        flatB = malloc((size_t)N_pad * K_pad * sizeof(int));
     }
 
-    /* Per-rank slabs — allocated by every rank just before the comms. */
-    int *chunk_A = calloc((size_t)n_rows * N_pad, sizeof(int));
-    int *chunk_C = calloc((size_t)slab, sizeof(int));
+    int sizeN = rows_per_proc_A * N_pad;
+    int sizeK = (rows_per_proc_A/2) * (K_pad/2);
+    /* Local buffers (every rank). */
+    int *buffA = calloc((size_t)sizeN, sizeof(int));
+    int *buffC = calloc((size_t)sizeK, sizeof(int));
 
     /* Distribute B (broadcast) and A (scatter rows). */
-    MPI_Bcast(bigB, N_pad * K_pad, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Scatter(bigA, n_rows * N_pad, MPI_INT,
-                myA,  n_rows * N_pad, MPI_INT,
+    
+    MPI_Bcast(flatB, pad, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Scatter(flatA, sizeN, MPI_INT,
+                buffA, sizeN, MPI_INT,
                 0, MPI_COMM_WORLD);
 
-    /* Tile counts hoisted out of the kernel for clarity. */
-    int row_tiles = n_rows / BLOCK;
-    int col_tiles = K_pad / BLOCK;
-    int inner_tiles = N_pad / BLOCK;
-
-    /* Tiled, register-blocked RMM (inlined — no helper). The regs[] array
-       lets the compiler hold all BLOCK column accumulators in registers and
-       reuse aL/aR across BLOCK jj-values, which vectorizes very well under
+    /* Tiled, register-blocked RMM (inlined — no helper). The acc[] array
+       lets the compiler hold all 32 column accumulators in registers and
+       reuse a0/a1 across 32 J-values, which vectorizes very well under
        -O3 -march=native -funroll-loops. */
-    for (int bi = 0; bi < row_tiles; bi++) {
-        for (int bj = 0; bj < col_tiles; bj++) {
-            for (int bk = 0; bk < inner_tiles; bk++) {
-                for (int ii = 0; ii < BLOCK; ii++) {
-                    int regs[BLOCK] = {0};
-                    for (int kk = 0; kk < BLOCK; kk++) {
-                        int aL = myA[(bi*BLOCK + ii*2    )*N_pad + (bk*BLOCK + kk)];
-                        int aR = myA[(bi*BLOCK + ii*2 + 1)*N_pad + (bk*BLOCK + kk)];
-                        for (int jj = 0; jj < BLOCK; jj++) {
-                            int bL = flatB[(bk*BLOCK + kk)*K_pad + (bj*BLOCK + jj*2    )];
-                            int bR = flatB[(bk*BLOCK + kk)*K_pad + (bj*BLOCK + jj*2 + 1)];
-                            regs[jj] += aL*bL + aL*bR + aR*bL + aR*bR;
+    for (int tile_row = 0; tile_row < rows_per_proc_A / TILE_SIZE * 2; tile_row++) {
+
+        for (int tile_col = 0; tile_col < K_pad / TILE_SIZE * 2; tile_col++) {
+
+            for (int k = 0; k < N_pad / TILE_SIZE * 2; k++) {
+
+                for (int I = 0; I < TILE_SIZE; I++) {
+
+                    int acc[TILE_SIZE] = {0};
+
+                    for (int n = 0; n < TILE_SIZE * 2; n++) {
+
+                        int A0 = buffA[(tile_row * TILE_SIZE * 2 + I*2)* N_pad + (k * TILE_SIZE * 2 + n)];
+                        int A1 = buffA[(tile_row * TILE_SIZE * 2 + I*2 + 1)* N_pad + (k * TILE_SIZE * 2 + n)];
+
+                        for (int J = 0; J < TILE_SIZE; J++) {
+
+                            int B0 = flatB[(k*TILE_SIZE * 2 + n)*K_pad + (tile_col*TILE_SIZE * 2 + J*2    )];
+                            int B1 = flatB[(k*TILE_SIZE * 2 + n)*K_pad + (tile_col*TILE_SIZE * 2 + J*2 + 1)];
+                            acc[J] += A0*B0 + A0*B1 + A1*B0 + A1*B1;
                         }
                     }
-                    for (int jj = 0; jj < BLOCK; jj++)
-                        myC[(bi*BLOCK + ii)*colsC + (bj*BLOCK + jj)] += regs[jj];
+                    for (int J = 0; J < TILE_SIZE; J++)
+                        buffC[(tile_row*TILE_SIZE + I)*(K_pad/2) + (tile_col*TILE_SIZE + J)] += acc[J];
                 }
             }
         }
     }
 
-    /* Every rank's myC is exactly slab ints (rowsC × colsC) thanks to padding,
-       so plain MPI_Gather is enough — no Gatherv needed. */
-    MPI_Gather(myC,  slab, MPI_INT,
-               bigC, slab, MPI_INT,
+    /* Every rank's localC slice is the same size (rows_per_proc_A/2 × K_pad/2)
+       thanks to padding, so plain MPI_Gather is enough — no Gatherv needed. */
+    MPI_Gather(buffC, sizeK, MPI_INT,
+               flatC, sizeK, MPI_INT,
                0, MPI_COMM_WORLD);
 
-    free(myA);
-    free(myC);
-    free(bigB);
+    free(buffA);
+    free(buffC);
+    free(flatB);
 
     if (rank == 0) {
         double totaltime = elapsed_time();
@@ -156,7 +152,7 @@ int main(int argc, char *argv[]) {
 
         for (int i = 0; i < M/2; i++)
             for (int j = 0; j < K/2; j++)
-                matC[i][j] = bigC[i * colsC + j];
+                matC[i][j] = flatC_pad[i * (K_pad/2) + j];
 
         printf("Computation Done!\n");
         if(debug)
@@ -164,8 +160,8 @@ int main(int argc, char *argv[]) {
         printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
         write_csv(matC, M/2, K/2, "matC.csv");
 
-        free(bigA);
-        free(bigC);
+        free(flatA_pad);
+        free(flatC_pad);
     }
 
     MPI_Finalize();

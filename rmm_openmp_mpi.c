@@ -13,6 +13,7 @@ SCIPER		: 381189 & 373384
 #include <omp.h>
 
 #define BLOCK 16
+#define BLOCKAB (BLOCK * 2)   /* input-matrix tile size: 2 rows of A per row of C */
 
 
 int main(int argc, char *argv[]) {
@@ -44,14 +45,14 @@ int main(int argc, char *argv[]) {
     omp_set_num_threads(nthreads);
 
     int rows_min = (M + nprocs - 1) / nprocs;
-    int rows_blk = (rows_min + BLOCK - 1) / BLOCK;
-    int n_rows   = rows_blk * BLOCK;
+    int rows_blk = (rows_min + BLOCKAB - 1) / BLOCKAB;
+    int n_rows   = rows_blk * BLOCKAB;
 
     int n_blocks = (N + BLOCK - 1) / BLOCK;
     int N_pad    = n_blocks * BLOCK;
 
-    int k_groups = (K + BLOCK - 1) / BLOCK;
-    int K_pad    = k_groups * BLOCK;
+    int k_groups = (K + BLOCKAB - 1) / BLOCKAB;
+    int K_pad    = k_groups * BLOCKAB;
 
     int rowsC = n_rows / 2;
     int colsC = K_pad / 2;
@@ -109,32 +110,37 @@ int main(int argc, char *argv[]) {
                 chunk_A, n_rows * N_pad, MPI_INT,
                 0, MPI_COMM_WORLD);
 
-    /* Tile counts hoisted out of the kernel for clarity. */
-    int row_tiles = n_rows / BLOCK;
-    int col_tiles = K_pad / BLOCK;
+    /* Tile counts hoisted out of the kernel for clarity.
+       row/col tiles index into BLOCKAB-sized blocks of A and B (the kernel
+       processes two A rows and two B cols per output element). */
+    int row_tiles = n_rows / BLOCKAB;
+    int col_tiles = K_pad / BLOCKAB;
     int inner_tiles = N_pad / BLOCK;
 
     /* Tiled, register-blocked RMM. The regs[] array lets the compiler hold
        all BLOCK column accumulators in registers and reuse aL/aR across
        BLOCK jj-values. OpenMP parallelizes over (bi, bj): each output tile
        is independent, so threads never collide on chunk_C writes. */
-    #pragma omp parallel for collapse(2) schedule(static)
-    for (int bi = 0; bi < row_tiles; bi++) {
-        for (int bj = 0; bj < col_tiles; bj++) {
-            for (int bk = 0; bk < inner_tiles; bk++) {
-                for (int ii = 0; ii < BLOCK; ii++) {
-                    int regs[BLOCK] = {0};
-                    for (int kk = 0; kk < BLOCK; kk++) {
-                        int aL = chunk_A[(bi*BLOCK + ii*2    )*N_pad + (bk*BLOCK + kk)];
-                        int aR = chunk_A[(bi*BLOCK + ii*2 + 1)*N_pad + (bk*BLOCK + kk)];
-                        for (int jj = 0; jj < BLOCK; jj++) {
-                            int bL = flatB[(bk*BLOCK + kk)*K_pad + (bj*BLOCK + jj*2    )];
-                            int bR = flatB[(bk*BLOCK + kk)*K_pad + (bj*BLOCK + jj*2 + 1)];
-                            regs[jj] += aL*bL + aL*bR + aR*bL + aR*bR;
+    #pragma omp parallel num_threads(nthreads)
+    {
+        #pragma omp for schedule(static)
+        for (int i = 0; i < row_tiles; i++) {
+            for (int j = 0; j < col_tiles; j++) {
+                for (int k = 0; k < inner_tiles; k++) {
+                    for (int l = 0; l < BLOCK; l++) {
+                        int results[BLOCK] = {0};
+                        for (int m = 0; m < BLOCK; m++) {
+                            int A0 = chunk_A[(i*BLOCKAB + l*2    )*N_pad + (k*BLOCK + m)];
+                            int A1 = chunk_A[(i*BLOCKAB + l*2 + 1)*N_pad + (k*BLOCK + m)];
+                            for (int ii = 0; ii < BLOCK; ii++) {
+                                int B0 = flatB[(k*BLOCK + m)*K_pad + (j*BLOCKAB + ii*2    )];
+                                int B1 = flatB[(k*BLOCK + m)*K_pad + (j*BLOCKAB + ii*2 + 1)];
+                                results[ii] += A0*B0 + A0*B1 + A1*B0 + A1*B1;
+                            }
                         }
+                        for (int jj = 0; jj < BLOCK; jj++)
+                            chunk_C[(i*BLOCK + l)*colsC + (j*BLOCK + jj)] += results[jj];
                     }
-                    for (int jj = 0; jj < BLOCK; jj++)
-                        chunk_C[(bi*BLOCK + ii)*colsC + (bj*BLOCK + jj)] += regs[jj];
                 }
             }
         }
