@@ -49,6 +49,7 @@ int main(int argc, char *argv[]) {
     for(int round = 0; round < nrounds; round++) {
 
         if(rank == 0) {
+
             int offset = 0;
 
             int max_msgs = (size / B1 + 2) * (nprocs - 1);
@@ -72,23 +73,18 @@ int main(int argc, char *argv[]) {
             free(send_reqs);
 
             int *result = calloc(size, sizeof(int));
+            int *buf = malloc(B2 * sizeof(int));   
 
             for(int p = 1; p < nprocs; p++) {
                 for(int i = 0; i < size; i += B2) {
 
                     int recv_size = (i + B2 <= size) ? B2 : (size - i);
 
-                    int *buf = malloc(recv_size * sizeof(int));
-
                     MPI_Recv(buf, recv_size, MPI_INT, p, 0,
                              MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
-                    for(int j = 0; j < recv_size; j++) {
-                        if (i + j < size)
-                            result[i + j] += buf[j];
-                    }
-
-                    free(buf);
+                    for(int j = 0; j < recv_size; j++)
+                        result[i + j] += buf[j];
                 }
             }
 
@@ -96,8 +92,10 @@ int main(int argc, char *argv[]) {
                 model[i] += result[i];
 
             free(result);
+            free(buf);
 
         } else {
+
             int local_size = chunk + (rank == nprocs-1 ? remainder : 0);
 
             int *local = malloc(local_size * sizeof(int));
