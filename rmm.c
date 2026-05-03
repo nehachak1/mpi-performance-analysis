@@ -27,13 +27,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Step 1: Read the values of M, N and K from the command line arguments. */
     int M = atoi(argv[1]);
     int N = atoi(argv[2]);
     int K = atoi(argv[3]);
     int debug = atoi(argv[4]);
 
-    if(M % 2 != 0 || N % 2 != 0 || K % 2 != 0) {
+    if(M % 2 || N % 2 || K % 2) {
         if(rank == 0) printf("M, N and K must be even\n");
         MPI_Finalize();
         return 1;
@@ -143,12 +142,11 @@ int main(int argc, char *argv[]) {
 
     free(buffC);
 
-    if (rank == 0) {
-        double totaltime = elapsed_time();
+    if(rank==0){
+        double t=elapsed_time();
 
-        /* Step 4: Write matrix C into a csv file matC.csv and exit. */
         int *matC[M/2];
-        init_mat(matC, M/2, K/2, -1);
+        init_mat(matC,M/2,K/2,-1);
 
         for (int i = 0; i < M/2; i++)
             for (int j = 0; j < K/2; j++)
@@ -160,8 +158,8 @@ int main(int argc, char *argv[]) {
         printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
         write_csv(matC, M/2, K/2, "matC.csv");
 
-        free(A_flattened);
-        free(C_flattened);
+        free(A_flat);
+        free(C_flat);
     }
 
     MPI_Finalize();
