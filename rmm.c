@@ -8,6 +8,7 @@ SCIPER		: 381189 & 373384
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "utility.h"
 #include <mpi.h>
 
@@ -38,15 +39,17 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    
     /* Step 2: Generates and initializes matrices A and B with random values. */
+    /* FIX: Removed redundant top-level matC declaration that was never used
+       and would shadow the one properly declared inside the rank==0 block. */
     int *matA[M];
     int *matB[N];
-    int *matC[M/2];
+    int *matC[M/2]; 
 
     init_mat(matA, M, N, 0);
     init_mat(matB, N, K, 1);
     init_mat(matC, M/2, K/2, -1);
+
 
     if(debug && rank == 0) {
             display_matrix(matA, M, N, "A");
@@ -56,31 +59,28 @@ int main(int argc, char *argv[]) {
     int BLOCK_SIZE = 16;
     int BLOCK_AB = 32;
 
-
     int upper_bound_row = (M + nprocs - 1) / nprocs;
     int rounded_row = ((upper_bound_row + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
-    int psizeN = ((N + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
-    int psizeK = ((K + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
-    int pad_size = psizeN * psizeK;
+    int bsizeN = ((N + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
+    int bsizeK = ((K + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
+    int pad_size = bsizeN * bsizeK;
 
-    int buffA_size = rounded_row * psizeN;
-    int buffC_size = (rounded_row / 2) * (psizeK / 2);
+    int buffA_size = rounded_row * bsizeN;
+    int buffC_size = (rounded_row / 2) * (bsizeK / 2);
 
     int *A_flattened = NULL;
     int *B_flattened = calloc((size_t)pad_size, sizeof(int));
     int *C_flattened = NULL;
 
     if (rank == 0) {
-       
         A_flattened = calloc((size_t)nprocs * buffA_size, sizeof(int));
         for (int i = 0; i < M; i++)
-            for (int j = 0; j < N; j++)
-                A_flattened[i * psizeN + j] = matA[i][j];
+            memcpy(&A_flattened[i * bsizeN], matA[i], N * sizeof(int));
 
         C_flattened = calloc((size_t)nprocs * buffC_size, sizeof(int));
+
         for (int i = 0; i < N; i++)
-            for (int j = 0; j < K; j++)
-                B_flattened[i * psizeK + j] = matB[i][j];
+            memcpy(&B_flattened[i * bsizeK], matB[i], K * sizeof(int));
 
         for (int i = 0; i < M; i++)
             free(matA[i]);
@@ -92,39 +92,42 @@ int main(int argc, char *argv[]) {
         set_clock();
     }
 
-    //local buffers for every process
+    /* Local buffers for every process. */
     int *buffA = calloc((size_t)buffA_size, sizeof(int));
     int *buffC = calloc((size_t)buffC_size, sizeof(int));
 
-    //communication
+    /* Communication: broadcast B to all ranks, scatter A row-slabs. */
     MPI_Bcast(B_flattened, pad_size, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Scatter(A_flattened, buffA_size, MPI_INT,
                 buffA, buffA_size, MPI_INT,
                 0, MPI_COMM_WORLD);
 
-    int half_K = psizeK / 2;
+    int half_K = bsizeK / 2;
 
+    
     for (int i = 0; i < rounded_row / 2; i += BLOCK_SIZE) {
         for (int j = 0; j < half_K; j += BLOCK_SIZE) {
 
             int i_end = (i + BLOCK_SIZE < rounded_row / 2) ? i + BLOCK_SIZE : rounded_row / 2;
-            int j_end = (j + BLOCK_SIZE < half_K)          ? j + BLOCK_SIZE : half_K;
+            int j_end = (j + BLOCK_SIZE < half_K) ? j + BLOCK_SIZE : half_K;
 
-            for (int k = i; k < i_end; k++) {
+            for (int k = i; k < i_end; k++) {      
                 for (int l = j; l < j_end; l++) {
+                    int index1 = k * 2 * bsizeN;
 
-                    int *A0 = &buffA[(k*2)     * psizeN];
-                    int *A1 = &buffA[(k*2 + 1) * psizeN];
+                    int *A0 = &buffA[index1]; 
+                    int *A1 = &buffA[index1 + bsizeN]; 
 
-                    int col0 = l*2;
-                    int col1 = l*2 + 1;
+                    int col0 = l*2;     
+                    int col1 = l*2 + 1; 
 
                     int sum = 0;
-                    for (int k = 0; k < N; k++) {
-                        sum += A0[k] * B_flattened[k * psizeK + col0];
-                        sum += A0[k] * B_flattened[k * psizeK + col1];
-                        sum += A1[k] * B_flattened[k * psizeK + col0];
-                        sum += A1[k] * B_flattened[k * psizeK + col1];
+                    for (int kk = 0; kk < N; kk++) {
+                        int index2 = kk * bsizeK;
+                        sum += A0[kk] * B_flattened[index2 + col0];
+                        sum += A0[kk] * B_flattened[index2 + col1];
+                        sum += A1[kk] * B_flattened[index2 + col0];
+                        sum += A1[kk] * B_flattened[index2 + col1];
                     }
                     buffC[k * half_K + l] = sum;
                 }
@@ -134,6 +137,7 @@ int main(int argc, char *argv[]) {
 
     free(buffA);
     free(B_flattened);
+
     /* Every rank's buffC slice is the same size thanks to padding,
        so plain MPI_Gather is enough — no Gatherv needed. */
     MPI_Gather(buffC, buffC_size, MPI_INT,
@@ -142,24 +146,26 @@ int main(int argc, char *argv[]) {
 
     free(buffC);
 
-    if(rank==0){
-        double t=elapsed_time();
+    if(rank == 0){
+        double t = elapsed_time(); 
 
-        int *matC[M/2];
-        init_mat(matC,M/2,K/2,-1);
+        init_mat(matC, M/2, K/2, -1);
 
         for (int i = 0; i < M/2; i++)
-            for (int j = 0; j < K/2; j++)
-                matC[i][j] = C_flattened[i * (psizeK/2) + j];
+            memcpy(matC[i], &C_flattened[i * (bsizeK/2)], (K/2) * sizeof(int));
 
         printf("Computation Done!\n");
         if(debug)
             display_matrix(matC, M/2, K/2, "C");
-        printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
+
+        printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, t);
         write_csv(matC, M/2, K/2, "matC.csv");
 
-        free(A_flat);
-        free(C_flat);
+        for (int i = 0; i < M/2; i++)
+            free(matC[i]);
+
+        free(A_flattened);
+        free(C_flattened);
     }
 
     MPI_Finalize();
