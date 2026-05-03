@@ -52,8 +52,8 @@ int main(int argc, char *argv[]) {
 
             int offset = 0;
 
-            int max_msgs = (size / B1 + 2) * (nprocs - 1);
-            MPI_Request *send_reqs = malloc(max_msgs * sizeof(MPI_Request));
+            int max_send_msgs = (size / B1 + 2) * (nprocs - 1);
+            MPI_Request *send_reqs = malloc(max_send_msgs * sizeof(MPI_Request));
             int scount = 0;
 
             for(int p = 1; p < nprocs; p++) {
@@ -73,18 +73,38 @@ int main(int argc, char *argv[]) {
             free(send_reqs);
 
             int *result = calloc(size, sizeof(int));
-            int *buf = malloc(B2 * sizeof(int));   
+
+            int max_recv_msgs = (size / B2 + 2) * (nprocs - 1);
+            MPI_Request *recv_reqs = malloc(max_recv_msgs * sizeof(MPI_Request));
+            int *recv_buf = malloc(max_recv_msgs * B2 * sizeof(int));
+
+            int rcount = 0;
 
             for(int p = 1; p < nprocs; p++) {
                 for(int i = 0; i < size; i += B2) {
 
                     int recv_size = (i + B2 <= size) ? B2 : (size - i);
 
-                    MPI_Recv(buf, recv_size, MPI_INT, p, 0,
-                             MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                    MPI_Irecv(&recv_buf[rcount * B2], recv_size, MPI_INT,
+                              p, 0, MPI_COMM_WORLD, &recv_reqs[rcount]);
 
-                    for(int j = 0; j < recv_size; j++)
-                        result[i + j] += buf[j];
+                    rcount++;
+                }
+            }
+
+            MPI_Waitall(rcount, recv_reqs, MPI_STATUSES_IGNORE);
+
+            rcount = 0;
+            for(int p = 1; p < nprocs; p++) {
+                for(int i = 0; i < size; i += B2) {
+
+                    int recv_size = (i + B2 <= size) ? B2 : (size - i);
+
+                    for(int j = 0; j < recv_size; j++) {
+                        result[i + j] += recv_buf[rcount * B2 + j];
+                    }
+
+                    rcount++;
                 }
             }
 
@@ -92,7 +112,8 @@ int main(int argc, char *argv[]) {
                 model[i] += result[i];
 
             free(result);
-            free(buf);
+            free(recv_reqs);
+            free(recv_buf);
 
         } else {
 
