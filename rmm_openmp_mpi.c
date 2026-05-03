@@ -12,9 +12,6 @@ SCIPER		: 381189 & 373384
 #include <mpi.h>
 #include <omp.h>
 
-#define TILE_SIZE 16
-#define TILE_AB   (TILE_SIZE * 2)
-
 int main(int argc, char *argv[]) {
 
     if(argc != 6) {
@@ -43,19 +40,20 @@ int main(int argc, char *argv[]) {
 
     omp_set_num_threads(nthreads);
 
-    /* Padded sizes — every rank computes the same values from M, N, K, nprocs.
-       Padded entries are zero (calloc) and contribute nothing to the sum. */
-    int rows_base = (M + nprocs - 1) / nprocs;
-    int rows_n = ((rows_base + TILE_AB - 1) / TILE_AB) * TILE_AB;
-    int N_pad = ((N + TILE_AB - 1) / TILE_AB) * TILE_AB;
-    int K_pad = ((K + TILE_AB - 1) / TILE_AB) * TILE_AB;
-    int pad = N_pad * K_pad;
+    int BLOCK_SIZE = 16;
+    int BLOCK_AB   = BLOCK_SIZE * 2;
 
+    int upper_bound_row = (M + nprocs - 1) / nprocs;
+    int rounded_row = ((upper_bound_row + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
+    int psizeN = ((N + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
+    int psizeK = ((K + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
+    int pad_size = psizeN * psizeK;
 
-    /* flatB_pad is allocated by every rank: rank 0 fills it from matB,
-       non-rank-0 use it as the receive buffer for MPI_Bcast. */
+    int buffA_size = rounded_row * psizeN;
+    int buffC_size = (rounded_row / 2) * (psizeK / 2);
+
     int *A_flattened = NULL;
-    int *B_flattened = calloc((size_t)pad, sizeof(int));
+    int *B_flattened = calloc((size_t)pad_size, sizeof(int));
     int *C_flattened = NULL;
 
     //Only process 0 initializes the matrices and starts the clock for memory improvement
@@ -72,88 +70,76 @@ int main(int argc, char *argv[]) {
             display_matrix(matB, N, K, "B");
         }
 
-        
-        A_flattened = calloc((size_t)nprocs * rows_n * N_pad, sizeof(int));
+        A_flattened = calloc((size_t)nprocs * buffA_size, sizeof(int));
         #pragma omp parallel for
         for (int i = 0; i < M; i++)
             for (int j = 0; j < N; j++)
-                A_flattened[i * N_pad + j] = matA[i][j];
-        
-        C_flattened = calloc((size_t)nprocs * (rows_n/2) * (K_pad/2), sizeof(int));
+                A_flattened[i * psizeN + j] = matA[i][j];
+
+        C_flattened = calloc((size_t)nprocs * buffC_size, sizeof(int));
         #pragma omp parallel for
         for (int i = 0; i < N; i++)
             for (int j = 0; j < K; j++)
-                B_flattened[i * K_pad + j] = matB[i][j];
+                B_flattened[i * psizeK + j] = matB[i][j];
 
         for (int i = 0; i < M; i++)
             free(matA[i]);
         for (int i = 0; i < N; i++)
             free(matB[i]);
-        
 
         /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
-        /* Parallelize and optimize this part only! */
         printf("Starting Computation...\n");
         set_clock();
     }
 
-    int sizeN = rows_n * N_pad;
-    int sizeK = (rows_n/2) * (K_pad/2);
-    /* Local buffers (every rank). */
-    int *buffA = calloc((size_t)sizeN, sizeof(int));
-    int *buffC = calloc((size_t)sizeK, sizeof(int));
+    //local buffers for every process
+    int *buffA = calloc((size_t)buffA_size, sizeof(int));
+    int *buffC = calloc((size_t)buffC_size, sizeof(int));
 
-    /* Distribute B (broadcast) and A (scatter rows). */
-    
-    MPI_Bcast(B_flattened, pad, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Scatter(A_flattened, sizeN, MPI_INT,
-                buffA, sizeN, MPI_INT,
+    //communication
+    MPI_Bcast(B_flattened, pad_size, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Scatter(A_flattened, buffA_size, MPI_INT,
+                buffA, buffA_size, MPI_INT,
                 0, MPI_COMM_WORLD);
 
-    /* Tiled, register-blocked RMM . The acc[] array
-       lets the compiler hold all 32 column accumulators in registers and
-       reuse a0/a1 across 32 J-values, which vectorizes very well under
-       -O3 -march=native -funroll-loops. */
+    int half_K = psizeK / 2;
+
     #pragma omp parallel num_threads(nthreads)
     {
-        #pragma omp for schedule(static)
-        for (int tile_row = 0; tile_row < rows_n / TILE_AB; tile_row++) {
+        #pragma omp for schedule(static) collapse(2)
+        for (int i = 0; i < rounded_row / 2; i += BLOCK_SIZE) {
+            for (int j = 0; j < half_K; j += BLOCK_SIZE) {
 
-            for (int tile_col = 0; tile_col < K_pad / TILE_AB; tile_col++) {
+                int i_end = (i + BLOCK_SIZE < rounded_row / 2) ? i + BLOCK_SIZE : rounded_row / 2;
+                int j_end = (j + BLOCK_SIZE < half_K)          ? j + BLOCK_SIZE : half_K;
 
-                for (int k = 0; k < N_pad / TILE_AB; k++) {
+                for (int i1 = i; i1 < i_end; i1++) {
+                    for (int j1 = j; j1 < j_end; j1++) {
 
-                    for (int I = 0; I < TILE_SIZE; I++) {
+                        int *A0 = &buffA[(i1*2)     * psizeN];
+                        int *A1 = &buffA[(i1*2 + 1) * psizeN];
 
-                        int tile[TILE_SIZE] = {0};
+                        int col0 = j1*2;
+                        int col1 = j1*2 + 1;
 
-                        for (int n = 0; n < TILE_AB; n++) {
-                            int indexA = (tile_row * TILE_AB + I*2) * N_pad + (k * TILE_AB + n);
-
-                            int A0 = buffA[indexA];
-                            int A1 = buffA[indexA + N_pad];
-
-                            for (int J = 0; J < TILE_SIZE; J++) {
-                                int indexB = (k * TILE_AB + n) * K_pad + (tile_col * TILE_AB + J * 2);
-
-                                int B0 = B_flattened[indexB];
-                                int B1 = B_flattened[indexB + 1];
-                                tile[J] += A0*B0 + A0*B1 + A1*B0 + A1*B1;
-                            }
+                        int sum = 0;
+                        for (int n = 0; n < N; n++) {
+                            sum += A0[n] * B_flattened[n * psizeK + col0];
+                            sum += A0[n] * B_flattened[n * psizeK + col1];
+                            sum += A1[n] * B_flattened[n * psizeK + col0];
+                            sum += A1[n] * B_flattened[n * psizeK + col1];
                         }
-                        for (int J = 0; J < TILE_SIZE; J++)
-                            buffC[(tile_row*TILE_SIZE + I)*(K_pad/2) + (tile_col*TILE_SIZE + J)] += tile[J];
+                        buffC[i1 * half_K + j1] = sum;
                     }
                 }
             }
         }
     }
-    
 
-    /* Every rank's localC slice is the same size (rows_per_proc_A/2 × K_pad/2)
-       thanks to padding, so plain MPI_Gather is enough — no Gatherv needed. */
-    MPI_Gather(buffC, sizeK, MPI_INT,
-               C_flattened, sizeK, MPI_INT,
+    /* Every rank's buffC slice is the same size thanks to padding,
+       so plain MPI_Gather is enough — no Gatherv needed. */
+    MPI_Gather(buffC, buffC_size, MPI_INT,
+               C_flattened, buffC_size, MPI_INT,
                0, MPI_COMM_WORLD);
 
     free(buffA);
@@ -169,7 +155,7 @@ int main(int argc, char *argv[]) {
 
         for (int i = 0; i < M/2; i++)
             for (int j = 0; j < K/2; j++)
-                matC[i][j] = C_flattened[i * (K_pad/2) + j];
+                matC[i][j] = C_flattened[i * (psizeK/2) + j];
 
         printf("Computation Done!\n");
         if(debug)
