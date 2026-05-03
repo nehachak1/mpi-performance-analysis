@@ -12,9 +12,8 @@ SCIPER		: 381189 & 373384
 #include <mpi.h>
 #include <omp.h>
 
-#define BLOCK 16
-#define BLOCKAB (BLOCK * 2)   /* input-matrix tile size: 2 rows of A per row of C */
-
+#define TILE_SIZE 16
+#define TILE_AB   (TILE_SIZE * 2)
 
 int main(int argc, char *argv[]) {
 
@@ -44,117 +43,122 @@ int main(int argc, char *argv[]) {
 
     omp_set_num_threads(nthreads);
 
-    int rows_min = (M + nprocs - 1) / nprocs;
-    int rows_blk = (rows_min + BLOCKAB - 1) / BLOCKAB;
-    int n_rows   = rows_blk * BLOCKAB;
+    /* Padded sizes — every rank computes the same values from M, N, K, nprocs.
+       Padded entries are zero (calloc) and contribute nothing to the sum. */
+    int rows_base = (M + nprocs - 1) / nprocs;
+    int rows_n = ((rows_base + TILE_AB - 1) / TILE_AB) * TILE_AB;
+    int N_pad = ((N + TILE_AB - 1) / TILE_AB) * TILE_AB;
+    int K_pad = ((K + TILE_AB - 1) / TILE_AB) * TILE_AB;
+    int pad = N_pad * K_pad;
 
-    int n_blocks = (N + BLOCK - 1) / BLOCK;
-    int N_pad    = n_blocks * BLOCK;
 
-    int k_groups = (K + BLOCKAB - 1) / BLOCKAB;
-    int K_pad    = k_groups * BLOCKAB;
+    /* flatB_pad is allocated by every rank: rank 0 fills it from matB,
+       non-rank-0 use it as the receive buffer for MPI_Bcast. */
+    int *A_flattened = NULL;
+    int *B_flattened = calloc((size_t)pad, sizeof(int));
+    int *C_flattened = NULL;
 
-    int rowsC = n_rows / 2;
-    int colsC = K_pad / 2;
-    int slab  = rowsC * colsC;          /* per-rank gather chunk size */
-
-    /* Step 2: Generates and initializes matrices A and B with random values. */
-    int *flatA = NULL;
-    int *flatB = NULL;
-    int *flatC = NULL;
-
+    //Only process 0 initializes the matrices and starts the clock for memory improvement
     if (rank == 0) {
         /* Step 2: Generates and initializes matrices A and B with random values. */
         int *matA[M];
         int *matB[N];
-        int *matC[M/2];
 
         init_mat(matA, M, N, 0);
         init_mat(matB, N, K, 1);
-        init_mat(matC, M/2, K/2, -1);
 
         if(debug) {
             display_matrix(matA, M, N, "A");
             display_matrix(matB, N, K, "B");
         }
 
-        flatA = calloc((size_t)nprocs * n_rows * N_pad, sizeof(int));
+        
+        A_flattened = calloc((size_t)nprocs * rows_n * N_pad, sizeof(int));
         #pragma omp parallel for
         for (int i = 0; i < M; i++)
             for (int j = 0; j < N; j++)
-                flatA[i * N_pad + j] = matA[i][j];
-
-        flatB = calloc((size_t)N_pad * K_pad, sizeof(int));
+                A_flattened[i * N_pad + j] = matA[i][j];
+        
+        C_flattened = calloc((size_t)nprocs * (rows_n/2) * (K_pad/2), sizeof(int));
         #pragma omp parallel for
         for (int i = 0; i < N; i++)
             for (int j = 0; j < K; j++)
-                flatB[i * K_pad + j] = matB[i][j];
+                B_flattened[i * K_pad + j] = matB[i][j];
 
-        flatC = calloc((size_t)nprocs * slab, sizeof(int));
+        for (int i = 0; i < M; i++)
+            free(matA[i]);
+        for (int i = 0; i < N; i++)
+            free(matB[i]);
+        
 
         /* Step 3: Computes the matrix C as the RMM of matrices A and B. */
         /* Parallelize and optimize this part only! */
         printf("Starting Computation...\n");
         set_clock();
-    } else {
-        flatB = malloc((size_t)N_pad * K_pad * sizeof(int));
     }
 
-    /* Per-rank slabs — allocated by every rank just before the comms. */
-    int *chunk_A = calloc((size_t)n_rows * N_pad, sizeof(int));
-    int *chunk_C = calloc((size_t)slab, sizeof(int));
+    int sizeN = rows_n * N_pad;
+    int sizeK = (rows_n/2) * (K_pad/2);
+    /* Local buffers (every rank). */
+    int *buffA = calloc((size_t)sizeN, sizeof(int));
+    int *buffC = calloc((size_t)sizeK, sizeof(int));
 
     /* Distribute B (broadcast) and A (scatter rows). */
-    MPI_Bcast(flatB, N_pad * K_pad, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Scatter(flatA,   n_rows * N_pad, MPI_INT,
-                chunk_A, n_rows * N_pad, MPI_INT,
+    
+    MPI_Bcast(B_flattened, pad, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Scatter(A_flattened, sizeN, MPI_INT,
+                buffA, sizeN, MPI_INT,
                 0, MPI_COMM_WORLD);
 
-    /* Tile counts hoisted out of the kernel for clarity.
-       row/col tiles index into BLOCKAB-sized blocks of A and B (the kernel
-       processes two A rows and two B cols per output element). */
-    int row_tiles = n_rows / BLOCKAB;
-    int col_tiles = K_pad / BLOCKAB;
-    int inner_tiles = N_pad / BLOCK;
-
-    /* Tiled, register-blocked RMM. The regs[] array lets the compiler hold
-       all BLOCK column accumulators in registers and reuse aL/aR across
-       BLOCK jj-values. OpenMP parallelizes over (bi, bj): each output tile
-       is independent, so threads never collide on chunk_C writes. */
+    /* Tiled, register-blocked RMM . The acc[] array
+       lets the compiler hold all 32 column accumulators in registers and
+       reuse a0/a1 across 32 J-values, which vectorizes very well under
+       -O3 -march=native -funroll-loops. */
     #pragma omp parallel num_threads(nthreads)
     {
         #pragma omp for schedule(static)
-        for (int i = 0; i < row_tiles; i++) {
-            for (int j = 0; j < col_tiles; j++) {
-                for (int k = 0; k < inner_tiles; k++) {
-                    for (int l = 0; l < BLOCK; l++) {
-                        int results[BLOCK] = {0};
-                        for (int m = 0; m < BLOCK; m++) {
-                            int A0 = chunk_A[(i*BLOCKAB + l*2    )*N_pad + (k*BLOCK + m)];
-                            int A1 = chunk_A[(i*BLOCKAB + l*2 + 1)*N_pad + (k*BLOCK + m)];
-                            for (int ii = 0; ii < BLOCK; ii++) {
-                                int B0 = flatB[(k*BLOCK + m)*K_pad + (j*BLOCKAB + ii*2    )];
-                                int B1 = flatB[(k*BLOCK + m)*K_pad + (j*BLOCKAB + ii*2 + 1)];
-                                results[ii] += A0*B0 + A0*B1 + A1*B0 + A1*B1;
+        for (int tile_row = 0; tile_row < rows_n / TILE_AB; tile_row++) {
+
+            for (int tile_col = 0; tile_col < K_pad / TILE_AB; tile_col++) {
+
+                for (int k = 0; k < N_pad / TILE_AB; k++) {
+
+                    for (int I = 0; I < TILE_SIZE; I++) {
+
+                        int tile[TILE_SIZE] = {0};
+
+                        for (int n = 0; n < TILE_AB; n++) {
+                            int indexA = (tile_row * TILE_AB + I*2) * N_pad + (k * TILE_AB + n);
+
+                            int A0 = buffA[indexA];
+                            int A1 = buffA[indexA + N_pad];
+
+                            for (int J = 0; J < TILE_SIZE; J++) {
+                                int indexB = (k * TILE_AB + n) * K_pad + (tile_col * TILE_AB + J * 2);
+
+                                int B0 = B_flattened[indexB];
+                                int B1 = B_flattened[indexB + 1];
+                                tile[J] += A0*B0 + A0*B1 + A1*B0 + A1*B1;
                             }
                         }
-                        for (int jj = 0; jj < BLOCK; jj++)
-                            chunk_C[(i*BLOCK + l)*colsC + (j*BLOCK + jj)] += results[jj];
+                        for (int J = 0; J < TILE_SIZE; J++)
+                            buffC[(tile_row*TILE_SIZE + I)*(K_pad/2) + (tile_col*TILE_SIZE + J)] += tile[J];
                     }
                 }
             }
         }
     }
+    
 
-    /* Every rank's chunk_C is exactly slab ints (rowsC × colsC) thanks to padding,
-       so plain MPI_Gather is enough — no Gatherv needed. */
-    MPI_Gather(chunk_C, slab, MPI_INT,
-               flatC,   slab, MPI_INT,
+    /* Every rank's localC slice is the same size (rows_per_proc_A/2 × K_pad/2)
+       thanks to padding, so plain MPI_Gather is enough — no Gatherv needed. */
+    MPI_Gather(buffC, sizeK, MPI_INT,
+               C_flattened, sizeK, MPI_INT,
                0, MPI_COMM_WORLD);
 
-    free(chunk_A);
-    free(chunk_C);
-    free(flatB);
+    free(buffA);
+    free(buffC);
+    free(B_flattened);
 
     if (rank == 0) {
         double totaltime = elapsed_time();
@@ -165,7 +169,7 @@ int main(int argc, char *argv[]) {
 
         for (int i = 0; i < M/2; i++)
             for (int j = 0; j < K/2; j++)
-                matC[i][j] = flatC[i * colsC + j];
+                matC[i][j] = C_flattened[i * (K_pad/2) + j];
 
         printf("Computation Done!\n");
         if(debug)
@@ -173,8 +177,8 @@ int main(int argc, char *argv[]) {
         printf("- Using %d procs: matC computed in %.4gs.\n", nprocs, totaltime);
         write_csv(matC, M/2, K/2, "matC.csv");
 
-        free(flatA);
-        free(flatC);
+        free(A_flattened);
+        free(C_flattened);
     }
 
     MPI_Finalize();
