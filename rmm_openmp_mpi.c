@@ -37,21 +37,20 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    omp_set_num_threads(nthreads);
+    if(rank == 0) {
+        int *matA[M];
+        int *matB[N];
 
-    /* Step 2: Generates and initializes matrices A and B with random values. */
-    int *matA[M];
-    int *matB[N];
-    int *matC[M/2];
-
-    init_mat(matA, M, N, 0);
-    init_mat(matB, N, K, 1);
-    init_mat(matC, M/2, K/2, -1);
+        init_mat(matA, M, N, 0);
+        init_mat(matB, N, K, 1);
+    }
 
     if(debug && rank == 0) {
         display_matrix(matA, M, N, "A");
         display_matrix(matB, N, K, "B");
     }
+
+    omp_set_num_threads(nthreads);
 
     int BLOCK_SIZE = 16;
     int BLOCK_AB   = BLOCK_SIZE * 2;
@@ -70,6 +69,8 @@ int main(int argc, char *argv[]) {
     int *C_flattened = NULL;
 
     if (rank == 0) {
+        
+
         A_flattened = calloc((size_t)nprocs * buffA_size, sizeof(int));
         for (int i = 0; i < M; i++)
             memcpy(&A_flattened[i * bsizeN], matA[i], N * sizeof(int));
@@ -149,6 +150,7 @@ int main(int argc, char *argv[]) {
     if (rank == 0) {
         double t = elapsed_time();
 
+        int *matC[M/2];
         init_mat(matC, M/2, K/2, -1);
 
         for (int i = 0; i < M/2; i++)

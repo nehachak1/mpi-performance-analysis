@@ -42,14 +42,14 @@ int main(int argc, char *argv[]) {
     /* Step 2: Generates and initializes matrices A and B with random values. */
     /* FIX: Removed redundant top-level matC declaration that was never used
        and would shadow the one properly declared inside the rank==0 block. */
-    int *matA[M];
-    int *matB[N];
-    int *matC[M/2]; 
+    
 
-    init_mat(matA, M, N, 0);
-    init_mat(matB, N, K, 1);
-    init_mat(matC, M/2, K/2, -1);
-
+    if(rank == 0) {
+        int *matA[M];
+        int *matB[N];
+        init_mat(matA, M, N, 0);
+        init_mat(matB, N, K, 1);
+    }
 
     if(debug && rank == 0) {
             display_matrix(matA, M, N, "A");
@@ -63,13 +63,13 @@ int main(int argc, char *argv[]) {
     int rounded_row = ((upper_bound_row + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
     int bsizeN = ((N + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
     int bsizeK = ((K + BLOCK_AB - 1) / BLOCK_AB) * BLOCK_AB;
-    int pad_size = bsizeN * bsizeK;
+    int block_size = bsizeN * bsizeK;
 
     int buffA_size = rounded_row * bsizeN;
     int buffC_size = (rounded_row / 2) * (bsizeK / 2);
 
     int *A_flattened = NULL;
-    int *B_flattened = calloc((size_t)pad_size, sizeof(int));
+    int *B_flattened = calloc((size_t)block_size, sizeof(int));
     int *C_flattened = NULL;
 
     if (rank == 0) {
@@ -97,7 +97,7 @@ int main(int argc, char *argv[]) {
     int *buffC = calloc((size_t)buffC_size, sizeof(int));
 
     /* Communication: broadcast B to all ranks, scatter A row-slabs. */
-    MPI_Bcast(B_flattened, pad_size, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(B_flattened, block_size, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Scatter(A_flattened, buffA_size, MPI_INT,
                 buffA, buffA_size, MPI_INT,
                 0, MPI_COMM_WORLD);
@@ -148,6 +148,7 @@ int main(int argc, char *argv[]) {
 
     if(rank == 0){
         double t = elapsed_time(); 
+        int *matC[M/2]; 
 
         init_mat(matC, M/2, K/2, -1);
 
